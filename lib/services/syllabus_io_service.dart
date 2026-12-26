@@ -6,22 +6,17 @@ import 'package:file_picker/file_picker.dart';
 
 import '../data/database.dart';
 
-class SyllabusImportResult {
-  final int importedCount;
-  final bool cancelled;
-
-  const SyllabusImportResult({
-    required this.importedCount,
-    this.cancelled = false,
-  });
-}
-
 class SyllabusIoService {
   const SyllabusIoService();
 
-  /// Opens the Android document picker, parses a JSON syllabus array,
+  /// Opens the Android document picker, parses a JSON syllabus/backup file,
   /// and returns Drift companions ready for batch insertion.
-  Future<List<TopicsCompanion>?> pickAndParseJson() async {
+  ///
+  /// When [preserveProgress] is `true`, saved `status`, `revisionStage`,
+  /// `assignedDate`, and `completedAt` fields are restored.
+  Future<List<TopicsCompanion>?> pickAndParseJson({
+    bool preserveProgress = false,
+  }) async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
       allowedExtensions: ['json'],
@@ -43,12 +38,15 @@ class SyllabusIoService {
       throw const FormatException('Unable to read the selected JSON file.');
     }
 
-    return parseTopicsJson(rawJson);
+    return parseTopicsJson(rawJson, preserveProgress: preserveProgress);
   }
 
   /// Parses JSON formatted either as a top-level array `[...]` or
   /// as an object containing a `"topics": [...]` array.
-  List<TopicsCompanion> parseTopicsJson(String rawJson) {
+  List<TopicsCompanion> parseTopicsJson(
+    String rawJson, {
+    bool preserveProgress = false,
+  }) {
     final decoded = jsonDecode(rawJson);
     final List<dynamic> list;
 
@@ -89,15 +87,52 @@ class SyllabusIoService {
       final sourceNote =
           (sourceRaw == null || sourceRaw.isEmpty) ? null : sourceRaw;
 
-      companions.add(
-        TopicsCompanion.insert(
-          subject: subject,
-          chapter: chapter,
-          topicTitle: topicTitle,
-          yieldLevel: Value(yieldLevel),
-          sourceNote: Value(sourceNote),
-        ),
-      );
+      if (preserveProgress) {
+        final status = switch (item['status']) {
+          int v when v >= 0 && v <= 2 => v,
+          _ => 0,
+        };
+        final revisionStage = switch (item['revisionStage']) {
+          int v when v >= 0 && v <= 3 => v,
+          _ => 0,
+        };
+        final assignedRaw = item['assignedDate'];
+        final parsedAssigned = assignedRaw is String
+            ? DateTime.tryParse(assignedRaw)
+            : null;
+        final normalizedAssigned = parsedAssigned == null
+            ? null
+            : AppDatabase.normalizeDate(parsedAssigned);
+
+        final completedRaw = item['completedAt'];
+        final completedAt = completedRaw is String
+            ? DateTime.tryParse(completedRaw)
+            : null;
+
+        companions.add(
+          TopicsCompanion.insert(
+            subject: subject,
+            chapter: chapter,
+            topicTitle: topicTitle,
+            yieldLevel: Value(yieldLevel),
+            sourceNote: Value(sourceNote),
+            status: Value(status),
+            revisionStage: Value(revisionStage),
+            assignedDate: Value(normalizedAssigned),
+            completedAt: Value(completedAt),
+          ),
+        );
+      } else {
+        companions.add(
+          TopicsCompanion.insert(
+            subject: subject,
+            chapter: chapter,
+            topicTitle: topicTitle,
+            yieldLevel: Value(yieldLevel),
+            sourceNote: Value(sourceNote),
+          ),
+        );
+      }
     }
 
     return companions;
@@ -128,15 +163,13 @@ class SyllabusIoService {
     final prettyJson = const JsonEncoder.withIndent('  ').convert(payload);
     final bytes = utf8.encode(prettyJson);
 
-    final outputPath = await FilePicker.platform.saveFile(
+    return FilePicker.platform.saveFile(
       dialogTitle: 'Export SyllabusPulse Backup',
       fileName: 'syllabus_pulse_backup.json',
       type: FileType.custom,
       allowedExtensions: ['json'],
       bytes: bytes,
     );
-
-    return outputPath;
   }
 
   /// 12 realistic multi-subject sample micro-topics for first-run exploration.
