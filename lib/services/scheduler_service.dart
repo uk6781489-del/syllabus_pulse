@@ -1,35 +1,27 @@
 import '../data/database.dart';
 import '../models/schedule_settings.dart';
+import 'date_utils.dart';
 
-/// Output of a schedule recalculation pass.
 class ScheduleResult {
-  /// Map of topicId -> new normalized assignedDate (or null when hidden/skipped).
   final Map<int, DateTime?> assignments;
-
-  /// True when remaining new/partial topics exceed dailyNewTopicCap across
-  /// all active days before the revision buffer window.
   final bool isScheduleOverloaded;
-
-  /// True when spaced-repetition reviews overflowed dailyReviewCap on one or
-  /// more days and had to be staggered forward.
-  final bool hasReviewOverflow;
+  final double requiredDailyNew;
 
   const ScheduleResult({
     required this.assignments,
     required this.isScheduleOverloaded,
-    this.hasReviewOverflow = false,
+    required this.requiredDailyNew,
   });
 }
 
-/// Output of a single end-of-day triage action.
-class TriageUpdate {
+class TriageOutcome {
   final int status;
   final int revisionStage;
   final DateTime? assignedDate;
   final DateTime? completedAt;
   final bool shouldRecalculateFromTomorrow;
 
-  const TriageUpdate({
+  const TriageOutcome({
     required this.status,
     required this.revisionStage,
     required this.assignedDate,
@@ -39,48 +31,19 @@ class TriageUpdate {
 }
 
 /// Pure Dart backward-scheduling & spaced-repetition engine.
+/// Panic Mode is handled strictly at the query layer (not by clearing dates).
 class SchedulerService {
   const SchedulerService();
 
-  /// Normalizes any DateTime to YYYY-MM-DD 00:00:00 local time.
-  static DateTime normalizeDate(DateTime dt) =>
-      DateTime(dt.year, dt.month, dt.day);
-
-  /// Returns the first active study day on or after [candidate] that avoids
-  /// [catchUpWeekday] (when non-zero), clamped to before [examDate].
-  DateTime nextActiveStudyDay({
-    required DateTime candidate,
-    required ScheduleSettings settings,
-  }) {
-    final normalized = normalizeDate(candidate);
-    final exam = normalizeDate(settings.examDate);
-    final latestDay = exam.subtract(const Duration(days: 1));
-
-    var cursor = normalized;
-    for (var i = 0; i < 7; i++) {
-      final isCatchUp = settings.catchUpWeekday != 0 &&
-          cursor.weekday == settings.catchUpWeekday;
-      if (!isCatchUp) {
-        return cursor.isAfter(latestDay) && !latestDay.isBefore(normalized)
-            ? latestDay
-            : cursor;
-      }
-      cursor = cursor.add(const Duration(days: 1));
-    }
-    return normalized;
-  }
-
-  /// Clamps a target review date so it never exceeds examDate - 1 day
-  /// (when examDate is at least one day ahead).
   DateTime clampToBeforeExam(
     DateTime target,
     DateTime examDate,
     DateTime referenceToday,
   ) {
-    final normalizedTarget = normalizeDate(target);
-    final normalizedExam = normalizeDate(examDate);
+    final normalizedTarget = DateUtils.normalize(target);
+    final normalizedExam = DateUtils.normalize(examDate);
     final latestReview = normalizedExam.subtract(const Duration(days: 1));
-    final normalizedRef = normalizeDate(referenceToday);
+    final normalizedRef = DateUtils.normalize(referenceToday);
 
     if (latestReview.isBefore(normalizedRef)) {
       return normalizedRef;
@@ -94,14 +57,13 @@ class SchedulerService {
     return normalizedTarget;
   }
 
-  /// Backward-schedules all unfinished topics starting from [startDate].
   ScheduleResult recalculateSchedule({
     required List<Topic> allTopics,
     required ScheduleSettings settings,
     required DateTime startDate,
   }) {
-    final start = normalizeDate(startDate);
-    final exam = normalizeDate(settings.examDate);
+    final start = DateUtils.normalize(startDate);
+    final exam = DateUtils.normalize(settings.examDate);
     final assignments = <int, DateTime?>{};
 
     final unfinished = allTopics.where((t) => t.status != 2).toList();
@@ -109,11 +71,10 @@ class SchedulerService {
       return const ScheduleResult(
         assignments: {},
         isScheduleOverloaded: false,
-        hasReviewOverflow: false,
+        requiredDailyNew: 0,
       );
     }
 
-    // 1. Separate Scheduled Reviews vs. New/Partial topics.
     final reviews = <Topic>[];
     final newOrPartial = <Topic>[];
 
@@ -121,66 +82,24 @@ class SchedulerService {
       if (topic.revisionStage > 0) {
         reviews.add(topic);
       } else {
+        // Leave existing dates on Low-Yield topics untouched; query hides them.
         if (settings.panicMode && topic.yieldLevel == 3) {
-          assignments[topic.id] = null;
           continue;
         }
         newOrPartial.add(topic);
       }
     }
 
-    // Enforce dailyReviewCap across reviews while honoring target dates.
-    final reviewCap = settings.dailyReviewCap < 1 ? 1 : settings.dailyReviewCap;
-    final latestReviewDay = exam.subtract(const Duration(days: 1)).isBefore(start)
-        ? start
-        : exam.subtract(const Duration(days: 1));
-
-    reviews.sort((a, b) {
-      final aDate = a.assignedDate == null ? start : normalizeDate(a.assignedDate!);
-      final bDate = b.assignedDate == null ? start : normalizeDate(b.assignedDate!);
-      final aRolled = aDate.isBefore(start) ? start : aDate;
-      final bRolled = bDate.isBefore(start) ? start : bDate;
-      final dateCmp = aRolled.compareTo(bRolled);
-      if (dateCmp != 0) return dateCmp;
-
-      // Higher revision stage and higher yield get the earlier slot.
-      final stageCmp = b.revisionStage.compareTo(a.revisionStage);
-      if (stageCmp != 0) return stageCmp;
-
-      final yieldCmp = a.yieldLevel.compareTo(b.yieldLevel);
-      if (yieldCmp != 0) return yieldCmp;
-
-      return a.id.compareTo(b.id);
-    });
-
-    final reviewLoadByDay = <DateTime, int>{};
-    var hasReviewOverflow = false;
-
+    // Roll overdue reviews forward to start; clamp past exam boundary.
     for (final review in reviews) {
-      final raw = review.assignedDate == null
+      final current = review.assignedDayEpoch == null
           ? start
-          : normalizeDate(review.assignedDate!);
-      var candidate = clampToBeforeExam(
-        raw.isBefore(start) ? start : raw,
-        exam,
-        start,
-      );
-
-      while ((reviewLoadByDay[candidate] ?? 0) >= reviewCap &&
-          candidate.isBefore(latestReviewDay)) {
-        hasReviewOverflow = true;
-        candidate = candidate.add(const Duration(days: 1));
-      }
-
-      if ((reviewLoadByDay[candidate] ?? 0) >= reviewCap) {
-        hasReviewOverflow = true;
-      }
-
-      reviewLoadByDay[candidate] = (reviewLoadByDay[candidate] ?? 0) + 1;
-      assignments[review.id] = candidate;
+          : DateUtils.fromEpochDay(review.assignedDayEpoch!);
+      final rolled = current.isBefore(start) ? start : current;
+      assignments[review.id] = clampToBeforeExam(rolled, exam, start);
     }
 
-    // Sort New/Partial: Partial (status == 1) first, then yieldLevel asc, then id asc.
+    // Sort New/Partial: Partial first, then yield ascending, then id ascending.
     newOrPartial.sort((a, b) {
       final aPartial = a.status == 1 ? 0 : 1;
       final bPartial = b.status == 1 ? 0 : 1;
@@ -196,11 +115,11 @@ class SchedulerService {
       return ScheduleResult(
         assignments: assignments,
         isScheduleOverloaded: false,
-        hasReviewOverflow: hasReviewOverflow,
+        requiredDailyNew: 0,
       );
     }
 
-    // 2. Reserve the final revisionBufferPercent of days strictly for revision.
+    // Reserve final revisionBufferPercent of days strictly for revision.
     final totalDays = exam.difference(start).inDays;
     final bufferDays = totalDays > 0
         ? (totalDays * settings.revisionBufferPercent).round()
@@ -208,8 +127,6 @@ class SchedulerService {
     final rawDeadline = exam.subtract(Duration(days: bufferDays));
     final newTopicDeadline = rawDeadline.isBefore(start) ? start : rawDeadline;
 
-    // 3. Collect all valid active study days between start and newTopicDeadline,
-    // excluding catchUpWeekday.
     final activeDays = <DateTime>[];
     var cursor = start;
     while (!cursor.isAfter(newTopicDeadline)) {
@@ -225,20 +142,20 @@ class SchedulerService {
       activeDays.add(start);
     }
 
-    // 4. Distribute up to dailyNewTopicCap per active day.
+    final requiredDailyNew = newOrPartial.length / activeDays.length;
     final cap = settings.dailyNewTopicCap < 1 ? 1 : settings.dailyNewTopicCap;
     var topicIndex = 0;
 
     for (final day in activeDays) {
-      for (var slot = 0; slot < cap && topicIndex < newOrPartial.length; slot++) {
+      for (var slot = 0;
+          slot < cap && topicIndex < newOrPartial.length;
+          slot++) {
         assignments[newOrPartial[topicIndex].id] = day;
         topicIndex++;
       }
       if (topicIndex >= newOrPartial.length) break;
     }
 
-    // Evenly distribute overflow topics across active days rather than
-    // spilling into the revision buffer.
     var isOverloaded = false;
     if (topicIndex < newOrPartial.length) {
       isOverloaded = true;
@@ -254,26 +171,30 @@ class SchedulerService {
     return ScheduleResult(
       assignments: assignments,
       isScheduleOverloaded: isOverloaded,
-      hasReviewOverflow: hasReviewOverflow,
+      requiredDailyNew: requiredDailyNew,
     );
   }
 
-  /// Triage Rule: Done -> advance spaced-repetition stage or Master.
-  TriageUpdate markTopicDone({
+  TriageOutcome doneOutcome({
     required Topic topic,
     required DateTime today,
     required DateTime examDate,
+    required List<int> intervals,
     DateTime? now,
   }) {
-    final normalizedToday = normalizeDate(today);
+    final normalizedToday = DateUtils.normalize(today);
     final timestamp = now ?? DateTime.now();
 
+    final i0 = intervals.isNotEmpty ? intervals[0] : 3;
+    final i1 = intervals.length > 1 ? intervals[1] : 7;
+    final i2 = intervals.length > 2 ? intervals[2] : 21;
+
     if (topic.revisionStage == 0) {
-      return TriageUpdate(
+      return TriageOutcome(
         status: 0,
         revisionStage: 1,
         assignedDate: clampToBeforeExam(
-          normalizedToday.add(const Duration(days: 3)),
+          normalizedToday.add(Duration(days: i0)),
           examDate,
           normalizedToday,
         ),
@@ -281,11 +202,11 @@ class SchedulerService {
         shouldRecalculateFromTomorrow: false,
       );
     } else if (topic.revisionStage == 1) {
-      return TriageUpdate(
+      return TriageOutcome(
         status: 0,
         revisionStage: 2,
         assignedDate: clampToBeforeExam(
-          normalizedToday.add(const Duration(days: 7)),
+          normalizedToday.add(Duration(days: i1)),
           examDate,
           normalizedToday,
         ),
@@ -293,11 +214,11 @@ class SchedulerService {
         shouldRecalculateFromTomorrow: false,
       );
     } else if (topic.revisionStage == 2) {
-      return TriageUpdate(
+      return TriageOutcome(
         status: 0,
         revisionStage: 3,
         assignedDate: clampToBeforeExam(
-          normalizedToday.add(const Duration(days: 21)),
+          normalizedToday.add(Duration(days: i2)),
           examDate,
           normalizedToday,
         ),
@@ -305,7 +226,7 @@ class SchedulerService {
         shouldRecalculateFromTomorrow: false,
       );
     } else {
-      return TriageUpdate(
+      return TriageOutcome(
         status: 2,
         revisionStage: topic.revisionStage,
         assignedDate: null,
@@ -315,31 +236,22 @@ class SchedulerService {
     }
   }
 
-  /// Triage Rule: Partial -> status 1, assignedDate = next active day from tomorrow.
-  TriageUpdate markTopicPartial({
+  TriageOutcome partialOutcome({
     required Topic topic,
     required DateTime today,
-    required ScheduleSettings settings,
   }) {
-    final tomorrow = normalizeDate(today).add(const Duration(days: 1));
-    final targetDate = nextActiveStudyDay(
-      candidate: tomorrow,
-      settings: settings,
-    );
-    return TriageUpdate(
+    final tomorrow = DateUtils.normalize(today).add(const Duration(days: 1));
+    return TriageOutcome(
       status: 1,
       revisionStage: topic.revisionStage,
-      assignedDate: targetDate,
+      assignedDate: tomorrow,
       completedAt: null,
       shouldRecalculateFromTomorrow: true,
     );
   }
 
-  /// Triage Rule: Carry Over / Missed -> status 0, clear assignedDate, rebalance.
-  TriageUpdate carryOverTopic({
-    required Topic topic,
-  }) {
-    return TriageUpdate(
+  TriageOutcome carryOverOutcome({required Topic topic}) {
+    return TriageOutcome(
       status: 0,
       revisionStage: topic.revisionStage,
       assignedDate: null,
