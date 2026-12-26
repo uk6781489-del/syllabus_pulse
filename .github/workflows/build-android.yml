@@ -61,7 +61,8 @@ jobs:
 
       - name: Analyze Dart code
         run: flutter analyze --no-fatal-infos
-
+      - name: Run unit tests
+        run: flutter test
       - name: Build Release APK
         run: flutter build apk --release
 
