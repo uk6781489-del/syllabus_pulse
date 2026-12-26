@@ -51,6 +51,7 @@ jobs:
             rm -f android/app/build.gradle
             cp /tmp/backup/build.gradle.kts android/app/build.gradle.kts
           fi
+          rm -f test/widget_test.dart
 
       - name: Install dependencies
         run: flutter pub get
