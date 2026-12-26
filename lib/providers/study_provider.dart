@@ -10,6 +10,29 @@ import '../services/notification_service.dart';
 import '../services/scheduler_service.dart';
 import '../services/syllabus_io_service.dart';
 
+/// Captures exact pre-triage state so Undo restores the full schedule cleanly.
+class TriageUndoSnapshot {
+  final Topic previousTopic;
+  final Map<int, DateTime?> previousAssignments;
+  final bool previousOverloaded;
+
+  const TriageUndoSnapshot({
+    required this.previousTopic,
+    required this.previousAssignments,
+    required this.previousOverloaded,
+  });
+}
+
+class TriageActionResult {
+  final TriageUndoSnapshot snapshot;
+  final DateTime? scheduledDate;
+
+  const TriageActionResult({
+    required this.snapshot,
+    required this.scheduledDate,
+  });
+}
+
 class StudyProvider extends ChangeNotifier {
   static const String _keyExamDate = 'exam_date_iso';
   static const String _keyDailyNewCap = 'daily_new_topic_cap';
@@ -30,11 +53,14 @@ class StudyProvider extends ChangeNotifier {
   List<Topic> _allTopics = [];
   List<Topic> _todayQueue = [];
   bool _isScheduleOverloaded = false;
+  bool _hasReviewOverflow = false;
   bool _isBusy = false;
   bool _notificationsEnabled = true;
+  DateTime _boundToday = SchedulerService.normalizeDate(DateTime.now());
 
   StreamSubscription<List<Topic>>? _allTopicsSub;
   StreamSubscription<List<Topic>>? _todayQueueSub;
+  Timer? _notifDebounceTimer;
 
   StudyProvider({
     required this.database,
@@ -48,10 +74,11 @@ class StudyProvider extends ChangeNotifier {
   List<Topic> get allTopics => _allTopics;
   List<Topic> get todayQueue => _todayQueue;
   bool get isScheduleOverloaded => _isScheduleOverloaded;
+  bool get hasReviewOverflow => _hasReviewOverflow;
   bool get isBusy => _isBusy;
   bool get notificationsEnabled => _notificationsEnabled;
 
-  DateTime get todayNormalized => SchedulerService.normalizeDate(DateTime.now());
+  DateTime get todayNormalized => _boundToday;
 
   int get daysUntilExam {
     final diff = _settings.examDate.difference(todayNormalized).inDays;
@@ -76,28 +103,45 @@ class StudyProvider extends ChangeNotifier {
 
   Future<void> initialize() async {
     await _loadSettings();
+    _boundToday = SchedulerService.normalizeDate(DateTime.now());
     _notificationsEnabled = await notificationService.areNotificationsEnabled();
 
     _bindStreams();
 
-    // Ensure schedule dates and rolling notifications are fresh on launch.
-    await _recalculateAndPersist(startDate: todayNormalized);
-    await notificationService.requestPermissionIfNeeded();
+    await _recalculateAndPersist(startDate: _boundToday);
+    _scheduleNotificationsDebounced(immediate: true);
+    notifyListeners();
+  }
+
+  /// Called by MainShell when the app returns to the foreground.
+  /// Handles midnight rollovers and permission changes made in Android Settings.
+  Future<void> handleAppResumed() async {
+    final currentToday = SchedulerService.normalizeDate(DateTime.now());
+    final dateChanged = currentToday != _boundToday;
+
     _notificationsEnabled = await notificationService.areNotificationsEnabled();
-    await _rescheduleNotificationsSafe();
+
+    if (dateChanged) {
+      _boundToday = currentToday;
+      _bindTodayStream();
+      await _recalculateAndPersist(startDate: _boundToday);
+      _scheduleNotificationsDebounced(immediate: true);
+    }
     notifyListeners();
   }
 
   void _bindStreams() {
     _allTopicsSub?.cancel();
-    _todayQueueSub?.cancel();
-
     _allTopicsSub = database.watchAllTopics().listen((rows) {
       _allTopics = rows;
       notifyListeners();
     });
+    _bindTodayStream();
+  }
 
-    _todayQueueSub = database.watchTodayQueue(todayNormalized).listen((rows) {
+  void _bindTodayStream() {
+    _todayQueueSub?.cancel();
+    _todayQueueSub = database.watchTodayQueue(_boundToday).listen((rows) {
       _todayQueue = rows;
       notifyListeners();
     });
@@ -106,8 +150,7 @@ class StudyProvider extends ChangeNotifier {
   Future<void> _loadSettings() async {
     final defaults = ScheduleSettings.defaults();
     final examIso = await _prefs.getString(_keyExamDate);
-    final parsedExam =
-        examIso != null ? DateTime.tryParse(examIso) : null;
+    final parsedExam = examIso != null ? DateTime.tryParse(examIso) : null;
 
     _settings = ScheduleSettings(
       examDate: parsedExam != null
@@ -151,7 +194,7 @@ class StudyProvider extends ChangeNotifier {
       if (recalculate) {
         await _recalculateAndPersist(startDate: todayNormalized);
       }
-      await _rescheduleNotificationsSafe();
+      _scheduleNotificationsDebounced();
     } finally {
       _setBusy(false);
     }
@@ -169,10 +212,22 @@ class StudyProvider extends ChangeNotifier {
       startDate: startDate,
     );
     _isScheduleOverloaded = result.isScheduleOverloaded;
+    _hasReviewOverflow = result.hasReviewOverflow;
     await database.updateAssignedDatesBatch(result.assignments);
   }
 
-  Future<void> _rescheduleNotificationsSafe() async {
+  void _scheduleNotificationsDebounced({bool immediate = false}) {
+    _notifDebounceTimer?.cancel();
+    if (immediate) {
+      unawaited(_runNotificationReschedule());
+      return;
+    }
+    _notifDebounceTimer = Timer(const Duration(milliseconds: 500), () {
+      unawaited(_runNotificationReschedule());
+    });
+  }
+
+  Future<void> _runNotificationReschedule() async {
     try {
       await notificationService.rescheduleNext7Days(
         database: database,
@@ -180,25 +235,44 @@ class StudyProvider extends ChangeNotifier {
       );
       _notificationsEnabled =
           await notificationService.areNotificationsEnabled();
+      notifyListeners();
     } catch (e) {
       debugPrint('Failed to reschedule notifications: $e');
     }
   }
 
-  Future<void> refreshNotificationStatus() async {
+  Future<bool> requestNotificationPermission() async {
+    final granted = await notificationService.requestPermissionIfNeeded();
     _notificationsEnabled = await notificationService.areNotificationsEnabled();
+    if (granted) {
+      _scheduleNotificationsDebounced(immediate: true);
+    }
     notifyListeners();
+    return granted;
   }
 
   Future<void> sendTestNotification() async {
     await notificationService.sendTestNotification();
-    await refreshNotificationStatus();
+    _notificationsEnabled = await notificationService.areNotificationsEnabled();
+    notifyListeners();
   }
 
-  // --- End-of-Day Triage Actions (each returns previous snapshot for Undo) ---
+  Future<TriageUndoSnapshot> _captureSnapshot(Topic topic) async {
+    final all = await database.getAllTopics();
+    final assignments = <int, DateTime?>{
+      for (final t in all) t.id: t.assignedDate,
+    };
+    return TriageUndoSnapshot(
+      previousTopic: topic,
+      previousAssignments: assignments,
+      previousOverloaded: _isScheduleOverloaded,
+    );
+  }
 
-  Future<Topic> markTopicDone(Topic topic) async {
-    final snapshot = topic;
+  // --- End-of-Day Triage Actions ---
+
+  Future<TriageActionResult> markTopicDone(Topic topic) async {
+    final snapshot = await _captureSnapshot(topic);
     final update = schedulerService.markTopicDone(
       topic: topic,
       today: todayNormalized,
@@ -212,16 +286,20 @@ class StudyProvider extends ChangeNotifier {
       assignedDate: update.assignedDate,
       completedAt: update.completedAt,
     );
-    await _rescheduleNotificationsSafe();
-    return snapshot;
+    _scheduleNotificationsDebounced();
+    return TriageActionResult(
+      snapshot: snapshot,
+      scheduledDate: update.assignedDate,
+    );
   }
 
-  Future<Topic> markTopicPartial(Topic topic) async {
-    final snapshot = topic;
+  Future<TriageActionResult> markTopicPartial(Topic topic) async {
+    final snapshot = await _captureSnapshot(topic);
     final tomorrow = todayNormalized.add(const Duration(days: 1));
     final update = schedulerService.markTopicPartial(
       topic: topic,
       today: todayNormalized,
+      settings: _settings,
     );
 
     await database.updateTopicTriage(
@@ -235,12 +313,15 @@ class StudyProvider extends ChangeNotifier {
     if (update.shouldRecalculateFromTomorrow) {
       await _recalculateAndPersist(startDate: tomorrow);
     }
-    await _rescheduleNotificationsSafe();
-    return snapshot;
+    _scheduleNotificationsDebounced();
+    return TriageActionResult(
+      snapshot: snapshot,
+      scheduledDate: update.assignedDate,
+    );
   }
 
-  Future<Topic> carryOverTopic(Topic topic) async {
-    final snapshot = topic;
+  Future<TriageActionResult> carryOverTopic(Topic topic) async {
+    final snapshot = await _captureSnapshot(topic);
     final tomorrow = todayNormalized.add(const Duration(days: 1));
     final update = schedulerService.carryOverTopic(topic: topic);
 
@@ -255,17 +336,22 @@ class StudyProvider extends ChangeNotifier {
     if (update.shouldRecalculateFromTomorrow) {
       await _recalculateAndPersist(startDate: tomorrow);
     }
-    await _rescheduleNotificationsSafe();
-    return snapshot;
+    _scheduleNotificationsDebounced();
+    return TriageActionResult(
+      snapshot: snapshot,
+      scheduledDate: null,
+    );
   }
 
-  Future<void> restoreTopicSnapshot(Topic snapshot) async {
-    await database.updateTopic(snapshot);
-    await _recalculateAndPersist(startDate: todayNormalized);
-    await _rescheduleNotificationsSafe();
+  /// True Undo: restores both the topic row and exact prior date assignments.
+  Future<void> restoreUndoSnapshot(TriageUndoSnapshot snapshot) async {
+    await database.updateTopic(snapshot.previousTopic);
+    await database.updateAssignedDatesBatch(snapshot.previousAssignments);
+    _isScheduleOverloaded = snapshot.previousOverloaded;
+    _scheduleNotificationsDebounced();
+    notifyListeners();
   }
 
-  /// Pulls the next upcoming unfinished topic to today when queue is empty.
   Future<Topic?> studyNextTopicEarly() async {
     final today = todayNormalized;
     final all = await database.getUnfinishedTopics();
@@ -299,7 +385,7 @@ class StudyProvider extends ChangeNotifier {
       assignedDate: today,
       completedAt: chosen.completedAt,
     );
-    await _rescheduleNotificationsSafe();
+    _scheduleNotificationsDebounced();
     return chosen;
   }
 
@@ -327,7 +413,7 @@ class StudyProvider extends ChangeNotifier {
       ),
     );
     await _recalculateAndPersist(startDate: todayNormalized);
-    await _rescheduleNotificationsSafe();
+    _scheduleNotificationsDebounced();
   }
 
   Future<void> editTopic({
@@ -353,23 +439,50 @@ class StudyProvider extends ChangeNotifier {
       ),
     );
     await _recalculateAndPersist(startDate: todayNormalized);
-    await _rescheduleNotificationsSafe();
+    _scheduleNotificationsDebounced();
   }
 
-  Future<void> deleteTopic(int id) async {
-    await database.deleteTopic(id);
+  Future<TriageUndoSnapshot> deleteTopic(Topic topic) async {
+    final snapshot = await _captureSnapshot(topic);
+    await database.deleteTopic(topic.id);
     await _recalculateAndPersist(startDate: todayNormalized);
-    await _rescheduleNotificationsSafe();
+    _scheduleNotificationsDebounced();
+    return snapshot;
   }
 
-  Future<int> importSyllabusFromJson() async {
+  Future<void> restoreDeletedTopic(TriageUndoSnapshot snapshot) async {
+    final t = snapshot.previousTopic;
+    await database.insertTopic(
+      TopicsCompanion.insert(
+        subject: t.subject,
+        chapter: t.chapter,
+        topicTitle: t.topicTitle,
+        yieldLevel: Value(t.yieldLevel),
+        sourceNote: Value(t.sourceNote),
+        status: Value(t.status),
+        revisionStage: Value(t.revisionStage),
+        assignedDate: Value(t.assignedDate),
+        completedAt: Value(t.completedAt),
+      ),
+    );
+    await _recalculateAndPersist(startDate: todayNormalized);
+    _scheduleNotificationsDebounced();
+  }
+
+  Future<int> importSyllabusFromJson({bool restoreBackup = false}) async {
     _setBusy(true);
     try {
-      final parsed = await ioService.pickAndParseJson();
+      final parsed = await ioService.pickAndParseJson(
+        preserveProgress: restoreBackup,
+      );
       if (parsed == null) return 0;
+
+      if (restoreBackup) {
+        await database.clearAllTopics();
+      }
       await database.insertTopicsBatch(parsed);
       await _recalculateAndPersist(startDate: todayNormalized);
-      await _rescheduleNotificationsSafe();
+      _scheduleNotificationsDebounced(immediate: true);
       return parsed.length;
     } finally {
       _setBusy(false);
@@ -382,7 +495,7 @@ class StudyProvider extends ChangeNotifier {
       final samples = ioService.buildSampleSyllabus();
       await database.insertTopicsBatch(samples);
       await _recalculateAndPersist(startDate: todayNormalized);
-      await _rescheduleNotificationsSafe();
+      _scheduleNotificationsDebounced(immediate: true);
       return samples.length;
     } finally {
       _setBusy(false);
@@ -404,7 +517,8 @@ class StudyProvider extends ChangeNotifier {
     try {
       await database.clearAllTopics();
       _isScheduleOverloaded = false;
-      await _rescheduleNotificationsSafe();
+      _hasReviewOverflow = false;
+      _scheduleNotificationsDebounced(immediate: true);
     } finally {
       _setBusy(false);
     }
@@ -417,6 +531,7 @@ class StudyProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _notifDebounceTimer?.cancel();
     _allTopicsSub?.cancel();
     _todayQueueSub?.cancel();
     database.close();
