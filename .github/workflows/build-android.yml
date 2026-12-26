@@ -1,0 +1,71 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Generate missing Flutter Android scaffolding
+        run: |
+          mkdir -p /tmp/backup
+          cp pubspec.yaml /tmp/backup/pubspec.yaml
+          cp android/app/src/main/AndroidManifest.xml /tmp/backup/AndroidManifest.xml
+          if [ -f android/app/build.gradle ]; then
+            cp android/app/build.gradle /tmp/backup/build.gradle
+          fi
+          if [ -f android/app/build.gradle.kts ]; then
+            cp android/app/build.gradle.kts /tmp/backup/build.gradle.kts
+          fi
+
+          # Create missing gradle wrapper, MainActivity, icons, and styles
+          flutter create --platforms=android --org com.example --project-name syllabus_pulse .
+
+          # Restore your custom files
+          cp /tmp/backup/pubspec.yaml pubspec.yaml
+          cp /tmp/backup/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          if [ -f /tmp/backup/build.gradle ]; then
+            rm -f android/app/build.gradle.kts
+            cp /tmp/backup/build.gradle android/app/build.gradle
+          fi
+          if [ -f /tmp/backup/build.gradle.kts ]; then
+            rm -f android/app/build.gradle
+            cp /tmp/backup/build.gradle.kts android/app/build.gradle.kts
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Generate Drift database code
+        run: dart run build_runner build --delete-conflicting-outputs
+
+      - name: Analyze Dart code
+        run: flutter analyze --no-fatal-infos
+
+      - name: Build Release APK
+        run: flutter build apk --release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SyllabusPulse-release-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
