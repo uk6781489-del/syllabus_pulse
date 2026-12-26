@@ -1,7 +1,7 @@
 name: syllabus_pulse
 description: Offline-first daily syllabus scheduler and study notifier.
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: ^3.5.0
@@ -22,13 +22,14 @@ dependencies:
   # Preferences (SharedPreferencesAsync API)
   shared_preferences: ^2.5.3
 
-  # Local notifications & timezones
+  # Local notifications & timezones (v5 returns TimezoneInfo)
   flutter_local_notifications: ^19.0.0
   timezone: ^0.10.0
-  flutter_timezone: ^4.1.1
+  flutter_timezone: ^5.0.0
 
-  # File import/export, external resource links, date formatting
+  # File import/export, sharing, external links, date formatting
   file_picker: ^10.1.2
+  share_plus: ^10.1.4
   url_launcher: ^6.3.1
   intl: ^0.20.2
 
