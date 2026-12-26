@@ -1,19 +1,18 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:drift/drift.dart';
+import 'package:drift/drift.dart' show Value;
 import 'package:file_picker/file_picker.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../data/database.dart';
+import 'date_utils.dart';
 
 class SyllabusIoService {
   const SyllabusIoService();
 
-  /// Opens the Android document picker, parses a JSON syllabus/backup file,
-  /// and returns Drift companions ready for batch insertion.
-  ///
-  /// When [preserveProgress] is `true`, saved `status`, `revisionStage`,
-  /// `assignedDate`, and `completedAt` fields are restored.
   Future<List<TopicsCompanion>?> pickAndParseJson({
     bool preserveProgress = false,
   }) async {
@@ -41,8 +40,6 @@ class SyllabusIoService {
     return parseTopicsJson(rawJson, preserveProgress: preserveProgress);
   }
 
-  /// Parses JSON formatted either as a top-level array `[...]` or
-  /// as an object containing a `"topics": [...]` array.
   List<TopicsCompanion> parseTopicsJson(
     String rawJson, {
     bool preserveProgress = false,
@@ -87,6 +84,9 @@ class SyllabusIoService {
       final sourceNote =
           (sourceRaw == null || sourceRaw.isEmpty) ? null : sourceRaw;
 
+      final notesRaw = (item['notes'] as String?)?.trim();
+      final notes = (notesRaw == null || notesRaw.isEmpty) ? null : notesRaw;
+
       if (preserveProgress) {
         final status = switch (item['status']) {
           int v when v >= 0 && v <= 2 => v,
@@ -97,17 +97,17 @@ class SyllabusIoService {
           _ => 0,
         };
         final assignedRaw = item['assignedDate'];
-        final parsedAssigned = assignedRaw is String
-            ? DateTime.tryParse(assignedRaw)
-            : null;
-        final normalizedAssigned = parsedAssigned == null
-            ? null
-            : AppDatabase.normalizeDate(parsedAssigned);
+        final parsedAssigned =
+            assignedRaw is String ? DateTime.tryParse(assignedRaw) : null;
+        final epochDay = parsedAssigned == null
+            ? (item['assignedDayEpoch'] is int
+                ? item['assignedDayEpoch'] as int
+                : null)
+            : DateUtils.toEpochDay(parsedAssigned);
 
         final completedRaw = item['completedAt'];
-        final completedAt = completedRaw is String
-            ? DateTime.tryParse(completedRaw)
-            : null;
+        final completedAt =
+            completedRaw is String ? DateTime.tryParse(completedRaw) : null;
 
         companions.add(
           TopicsCompanion.insert(
@@ -116,9 +116,10 @@ class SyllabusIoService {
             topicTitle: topicTitle,
             yieldLevel: Value(yieldLevel),
             sourceNote: Value(sourceNote),
+            notes: Value(notes),
             status: Value(status),
             revisionStage: Value(revisionStage),
-            assignedDate: Value(normalizedAssigned),
+            assignedDayEpoch: Value(epochDay),
             completedAt: Value(completedAt),
           ),
         );
@@ -130,6 +131,7 @@ class SyllabusIoService {
             topicTitle: topicTitle,
             yieldLevel: Value(yieldLevel),
             sourceNote: Value(sourceNote),
+            notes: Value(notes),
           ),
         );
       }
@@ -138,10 +140,10 @@ class SyllabusIoService {
     return companions;
   }
 
-  /// Exports all current topics to a user-chosen `.json` file via Android SAF.
-  Future<String?> exportTopicsToJsonFile(List<Topic> topics) async {
+  /// Writes JSON to a temp file and opens the Android share sheet.
+  Future<void> saveJsonToFile(List<Topic> topics) async {
     final payload = {
-      'version': 1,
+      'version': 2,
       'exportedAt': DateTime.now().toIso8601String(),
       'topics': topics
           .map(
@@ -151,9 +153,14 @@ class SyllabusIoService {
               'topicTitle': t.topicTitle,
               'yieldLevel': t.yieldLevel,
               'sourceNote': t.sourceNote,
+              'notes': t.notes,
               'status': t.status,
               'revisionStage': t.revisionStage,
-              'assignedDate': t.assignedDate?.toIso8601String(),
+              'assignedDayEpoch': t.assignedDayEpoch,
+              'assignedDate': t.assignedDayEpoch == null
+                  ? null
+                  : DateUtils.fromEpochDay(t.assignedDayEpoch!)
+                      .toIso8601String(),
               'completedAt': t.completedAt?.toIso8601String(),
             },
           )
@@ -161,19 +168,18 @@ class SyllabusIoService {
     };
 
     final prettyJson = const JsonEncoder.withIndent('  ').convert(payload);
-    final bytes = utf8.encode(prettyJson);
+    final dir = await getTemporaryDirectory();
+    final file = File(p.join(dir.path, 'syllabus_pulse_export.json'));
+    await file.writeAsString(prettyJson);
 
-    return FilePicker.platform.saveFile(
-      dialogTitle: 'Export SyllabusPulse Backup',
-      fileName: 'syllabus_pulse_backup.json',
-      type: FileType.custom,
-      allowedExtensions: ['json'],
-      bytes: bytes,
+    await Share.shareXFiles(
+      [XFile(file.path)],
+      subject: 'SyllabusPulse export',
     );
   }
 
-  /// 12 realistic multi-subject sample micro-topics for first-run exploration.
-  List<TopicsCompanion> buildSampleSyllabus() {
+  /// 12 realistic multi-subject sample micro-topics.
+  static List<TopicsCompanion> sampleCompanions() {
     final items = <(String, String, String, int, String?)>[
       (
         'Pathology',
