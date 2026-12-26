@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../providers/study_provider.dart';
 import 'settings_screen.dart';
+import 'stats_screen.dart';
 import 'syllabus_screen.dart';
 import 'today_screen.dart';
 
@@ -13,39 +14,25 @@ class MainShell extends StatefulWidget {
   State<MainShell> createState() => _MainShellState();
 }
 
-class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
+class _MainShellState extends State<MainShell> {
   int _selectedIndex = 0;
 
   static const List<Widget> _pages = [
     TodayScreen(),
     SyllabusScreen(),
+    StatsScreen(),
     SettingsScreen(),
   ];
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
-
     final provider = context.read<StudyProvider>();
     provider.notificationService.onNotificationTap = () {
       if (mounted) {
         setState(() => _selectedIndex = 0);
       }
     };
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      context.read<StudyProvider>().handleAppResumed();
-    }
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    super.dispose();
   }
 
   @override
@@ -70,6 +57,11 @@ class _MainShellState extends State<MainShell> with WidgetsBindingObserver {
             icon: Icon(Icons.menu_book_outlined),
             selectedIcon: Icon(Icons.menu_book),
             label: 'Syllabus',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.bar_chart_outlined),
+            selectedIcon: Icon(Icons.bar_chart),
+            label: 'Stats',
           ),
           NavigationDestination(
             icon: Icon(Icons.tune_outlined),
