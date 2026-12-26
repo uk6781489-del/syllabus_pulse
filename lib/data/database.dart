@@ -105,7 +105,7 @@ class AppDatabase extends _$AppDatabase {
               WHERE assigned_date IS NOT NULL
               ''',
             );
-            await m.migrate(topics);
+            
           }
           if (from < 3) {
             await m.createTable(coinLedger);
