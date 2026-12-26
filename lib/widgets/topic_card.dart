@@ -8,6 +8,7 @@ class TopicCard extends StatelessWidget {
   final VoidCallback onDone;
   final VoidCallback onPartial;
   final VoidCallback onCarryOver;
+  final VoidCallback onMarkMastered;
 
   const TopicCard({
     super.key,
@@ -15,6 +16,7 @@ class TopicCard extends StatelessWidget {
     required this.onDone,
     required this.onPartial,
     required this.onCarryOver,
+    required this.onMarkMastered,
   });
 
   bool _isHttpUrl(String note) {
@@ -40,10 +42,56 @@ class TopicCard extends StatelessWidget {
     }
   }
 
+  void _confirmMastered(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Mark as Mastered',
+                style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                "Mark as Mastered — you won't see this again in your daily queue.",
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: () {
+                  Navigator.of(ctx).pop();
+                  onMarkMastered();
+                },
+                icon: const Icon(Icons.verified_outlined),
+                label: const Text('Mark as Mastered'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Cancel'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+
+    final yieldBarColor = switch (topic.yieldLevel) {
+      1 => const Color(0xFF1B7A3E),
+      2 => const Color(0xFF8A5A00),
+      _ => const Color(0xFF5A5F6B),
+    };
 
     final (yieldLabel, yieldBg, yieldFg) = switch (topic.yieldLevel) {
       1 => ('High', colors.errorContainer, colors.onErrorContainer),
@@ -54,9 +102,9 @@ class TopicCard extends StatelessWidget {
     final stageLabel = topic.status == 1 && topic.revisionStage == 0
         ? 'Partial'
         : switch (topic.revisionStage) {
-            1 => '3d Review',
-            2 => '7d Review',
-            3 => '21d Review',
+            1 => 'Review 1',
+            2 => 'Review 2',
+            3 => 'Review 3',
             _ => 'New',
           };
 
@@ -67,12 +115,21 @@ class TopicCard extends StatelessWidget {
         ? colors.onSecondaryContainer
         : colors.onPrimaryContainer;
 
-    final note = topic.sourceNote?.trim();
-    final hasNote = note != null && note.isNotEmpty;
-    final noteIsLink = hasNote && _isHttpUrl(note);
+    final source = topic.sourceNote?.trim();
+    final hasSource = source != null && source.isNotEmpty;
+    final sourceIsLink = hasSource && _isHttpUrl(source);
+
+    final notes = topic.notes?.trim();
+    final hasNotes = notes != null && notes.isNotEmpty;
 
     return Card(
-      child: Padding(
+      clipBehavior: Clip.antiAlias,
+      child: Container(
+        decoration: BoxDecoration(
+          border: Border(
+            left: BorderSide(color: yieldBarColor, width: 4),
+          ),
+        ),
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -112,24 +169,22 @@ class TopicCard extends StatelessWidget {
                 color: colors.onSurfaceVariant,
               ),
             ),
-            if (hasNote) ...[
+            if (hasSource) ...[
               const SizedBox(height: 10),
-              if (noteIsLink)
+              if (sourceIsLink)
                 ActionChip(
                   avatar: const Icon(Icons.open_in_new, size: 16),
                   label: Text(
-                    note,
+                    source,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  onPressed: () => _openSourceUrl(context, note),
+                  onPressed: () => _openSourceUrl(context, source),
                 )
               else
                 Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   decoration: BoxDecoration(
                     color: colors.surfaceContainerLow,
                     borderRadius: BorderRadius.circular(10),
@@ -146,7 +201,7 @@ class TopicCard extends StatelessWidget {
                       const SizedBox(width: 6),
                       Flexible(
                         child: Text(
-                          note,
+                          source,
                           style: theme.textTheme.labelMedium?.copyWith(
                             color: colors.onSurfaceVariant,
                           ),
@@ -156,16 +211,48 @@ class TopicCard extends StatelessWidget {
                   ),
                 ),
             ],
+            if (hasNotes) ...[
+              const SizedBox(height: 6),
+              Theme(
+                data: theme.copyWith(dividerColor: Colors.transparent),
+                child: ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  childrenPadding: const EdgeInsets.only(bottom: 6),
+                  title: Text(
+                    'Study notes',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: colors.primary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  children: [
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        notes,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                          height: 1.4,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 14),
             Row(
               children: [
                 Expanded(
-                  child: FilledButton.icon(
-                    onPressed: onDone,
-                    icon: const Icon(Icons.check, size: 18),
-                    label: const Text('Done'),
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 10),
+                  child: GestureDetector(
+                    onLongPress: () => _confirmMastered(context),
+                    child: FilledButton.icon(
+                      onPressed: onDone,
+                      icon: const Icon(Icons.check, size: 18),
+                      label: const Text('Done'),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                      ),
                     ),
                   ),
                 ),
