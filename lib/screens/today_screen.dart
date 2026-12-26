@@ -14,11 +14,11 @@ class TodayScreen extends StatelessWidget {
     BuildContext context,
     StudyProvider provider,
     Topic topic,
-    String actionLabel,
-    Future<Topic> Function() action,
+    String Function(TriageActionResult result) messageBuilder,
+    Future<TriageActionResult> Function() action,
   ) async {
     HapticFeedback.lightImpact();
-    final snapshot = await action();
+    final result = await action();
 
     if (!context.mounted) return;
     final messenger = ScaffoldMessenger.of(context);
@@ -26,13 +26,13 @@ class TodayScreen extends StatelessWidget {
     messenger.showSnackBar(
       SnackBar(
         behavior: SnackBarBehavior.floating,
-        content: Text('$actionLabel: ${topic.topicTitle}'),
+        content: Text(messageBuilder(result)),
         duration: const Duration(seconds: 4),
         action: SnackBarAction(
           label: 'Undo',
           onPressed: () async {
             HapticFeedback.selectionClick();
-            await provider.restoreTopicSnapshot(snapshot);
+            await provider.restoreUndoSnapshot(result.snapshot);
           },
         ),
       ),
@@ -79,9 +79,20 @@ class TodayScreen extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: [
           _SummaryHeaderCard(provider: provider),
-          if (provider.isScheduleOverloaded) ...[
+          if (!provider.notificationsEnabled && provider.totalTopicCount > 0) ...[
             const SizedBox(height: 12),
-            _OverloadBanner(dailyCap: provider.settings.dailyNewTopicCap),
+            _NotificationPermissionBanner(
+              onEnable: () => provider.requestNotificationPermission(),
+            ),
+          ],
+          if (provider.isScheduleOverloaded || provider.hasReviewOverflow) ...[
+            const SizedBox(height: 12),
+            _OverloadBanner(
+              dailyNewCap: provider.settings.dailyNewTopicCap,
+              dailyReviewCap: provider.settings.dailyReviewCap,
+              newOverloaded: provider.isScheduleOverloaded,
+              reviewOverflow: provider.hasReviewOverflow,
+            ),
           ],
           const SizedBox(height: 20),
           Row(
@@ -151,21 +162,32 @@ class TodayScreen extends StatelessWidget {
                     context,
                     provider,
                     topic,
-                    topic.revisionStage >= 3 ? 'Mastered' : 'Scheduled review',
+                    (res) {
+                      if (res.scheduledDate == null) {
+                        return 'Mastered: ${topic.topicTitle}';
+                      }
+                      final d = DateFormat('MMM d').format(res.scheduledDate!);
+                      return 'Review set for $d: ${topic.topicTitle}';
+                    },
                     () => provider.markTopicDone(topic),
                   ),
                   onPartial: () => _handleTriage(
                     context,
                     provider,
                     topic,
-                    'Marked Partial (tomorrow)',
+                    (res) {
+                      final d = res.scheduledDate != null
+                          ? DateFormat('EEE, MMM d').format(res.scheduledDate!)
+                          : 'next study day';
+                      return 'Marked Partial ($d): ${topic.topicTitle}';
+                    },
                     () => provider.markTopicPartial(topic),
                   ),
                   onCarryOver: () => _handleTriage(
                     context,
                     provider,
                     topic,
-                    'Carried over smoothly',
+                    (_) => 'Carried over smoothly: ${topic.topicTitle}',
                     () => provider.carryOverTopic(topic),
                   ),
                 ),
@@ -267,16 +289,71 @@ class _SummaryHeaderCard extends StatelessWidget {
   }
 }
 
-class _OverloadBanner extends StatelessWidget {
-  final int dailyCap;
+class _NotificationPermissionBanner extends StatelessWidget {
+  final VoidCallback onEnable;
 
-  const _OverloadBanner({required this.dailyCap});
+  const _NotificationPermissionBanner({required this.onEnable});
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Card(
+      color: colors.primaryContainer.withValues(alpha: 0.5),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            Icon(Icons.notifications_outlined, color: colors.onPrimaryContainer),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Enable alerts to see your daily topics on the lock screen.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: colors.onPrimaryContainer,
+                    ),
+              ),
+            ),
+            TextButton(
+              onPressed: onEnable,
+              child: const Text('Enable'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _OverloadBanner extends StatelessWidget {
+  final int dailyNewCap;
+  final int dailyReviewCap;
+  final bool newOverloaded;
+  final bool reviewOverflow;
+
+  const _OverloadBanner({
+    required this.dailyNewCap,
+    required this.dailyReviewCap,
+    required this.newOverloaded,
+    required this.reviewOverflow,
+  });
 
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final bgColor = isDark ? const Color(0xFF42300D) : const Color(0xFFFEF3C7);
     final fgColor = isDark ? const Color(0xFFFCD34D) : const Color(0xFF92400E);
+
+    final parts = <String>[];
+    if (newOverloaded) {
+      parts.add(
+        'New topics exceed your daily cap of $dailyNewCap before the revision buffer.',
+      );
+    }
+    if (reviewOverflow) {
+      parts.add(
+        'Some reviews were staggered past your daily review cap of $dailyReviewCap.',
+      );
+    }
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -292,8 +369,7 @@ class _OverloadBanner extends StatelessWidget {
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              'Pacing tip: Topics slightly exceed your daily cap of $dailyCap before the revision buffer. '
-              'Consider raising your quota, adjusting the buffer, or enabling Panic Mode.',
+              'Pacing tip: ${parts.join(' ')}',
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: fgColor,
                     height: 1.35,
