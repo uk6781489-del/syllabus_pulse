@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
@@ -14,12 +16,15 @@ class NotificationService {
       'Morning lock-screen notifications naming your scheduled micro-topics.';
 
   static const int baseNotificationId = 100;
+  static const int fallbackWeeklyId = 107;
   static const int testNotificationId = 999;
 
   final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
 
   bool _initialized = false;
+  Future<void> _activeScheduleChain = Future<void>.value();
+  VoidCallback? onNotificationTap;
 
   Future<void> initialize() async {
     if (_initialized) return;
@@ -36,13 +41,22 @@ class NotificationService {
     const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
     const initSettings = InitializationSettings(android: androidSettings);
 
-    await _plugin.initialize(initSettings);
+    await _plugin.initialize(
+      initSettings,
+      onDidReceiveNotificationResponse: (NotificationResponse response) {
+        onNotificationTap?.call();
+      },
+    );
+
+    final launchDetails = await _plugin.getNotificationAppLaunchDetails();
+    if (launchDetails?.didNotificationLaunchApp ?? false) {
+      onNotificationTap?.call();
+    }
 
     final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
         AndroidFlutterLocalNotificationsPlugin>();
 
     if (androidPlugin != null) {
-      // Create high-importance channel so alerts appear on the lock screen.
       const channel = AndroidNotificationChannel(
         channelId,
         channelName,
@@ -57,7 +71,6 @@ class NotificationService {
     _initialized = true;
   }
 
-  /// Gracefully request Android 13+ POST_NOTIFICATIONS permission.
   Future<bool> requestPermissionIfNeeded() async {
     await initialize();
     final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
@@ -68,7 +81,6 @@ class NotificationService {
     return granted ?? false;
   }
 
-  /// Returns true if notifications are currently permitted on the device.
   Future<bool> areNotificationsEnabled() async {
     await initialize();
     final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
@@ -79,8 +91,21 @@ class NotificationService {
     return enabled ?? false;
   }
 
-  /// Cancels all scheduled alerts and schedules a rolling 7-day window.
+  /// Serializes notification rebuilds so rapid triage taps never race.
   Future<void> rescheduleNext7Days({
+    required AppDatabase database,
+    required ScheduleSettings settings,
+  }) {
+    final nextRun = _activeScheduleChain.then(
+      (_) => _performReschedule(database: database, settings: settings),
+    );
+    _activeScheduleChain = nextRun.catchError((Object e) {
+      debugPrint('Notification reschedule error: $e');
+    });
+    return nextRun;
+  }
+
+  Future<void> _performReschedule({
     required AppDatabase database,
     required ScheduleSettings settings,
   }) async {
@@ -100,6 +125,7 @@ class NotificationService {
     );
 
     final startIndex = nowLocal.isAfter(notificationTimeToday) ? 1 : 0;
+    var scheduledAny = false;
 
     for (var i = startIndex; i < 7; i++) {
       final targetDate = todayNormalized.add(Duration(days: i));
@@ -129,6 +155,7 @@ class NotificationService {
 
       if (body == null) continue;
 
+      scheduledAny = true;
       await _plugin.zonedSchedule(
         baseNotificationId + i,
         title,
@@ -136,11 +163,39 @@ class NotificationService {
         scheduledTime,
         _buildDetails(title: title, body: body),
         androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        payload: 'today',
+      );
+    }
+
+    // Day-8 weekly repeating fallback nudge so alerts never go silently dead
+    // if the user does not open the app for more than a week.
+    if (scheduledAny) {
+      final day8 = todayNormalized.add(const Duration(days: 7));
+      final fallbackTime = tz.TZDateTime(
+        tz.local,
+        day8.year,
+        day8.month,
+        day8.day,
+        settings.notificationHour,
+        settings.notificationMinute,
+      );
+      const fallbackTitle = 'Refresh Your Study Plan';
+      const fallbackBody =
+          'Open SyllabusPulse to update your upcoming 7-day study alerts.';
+
+      await _plugin.zonedSchedule(
+        fallbackWeeklyId,
+        fallbackTitle,
+        fallbackBody,
+        fallbackTime,
+        _buildDetails(title: fallbackTitle, body: fallbackBody),
+        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
+        payload: 'today',
       );
     }
   }
 
-  /// Immediately displays a test notification to confirm channel & permissions.
   Future<void> sendTestNotification() async {
     await initialize();
     await requestPermissionIfNeeded();
@@ -154,6 +209,7 @@ class NotificationService {
       title,
       body,
       _buildDetails(title: title, body: body),
+      payload: 'today',
     );
   }
 
