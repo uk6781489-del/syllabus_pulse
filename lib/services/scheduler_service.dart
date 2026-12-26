@@ -10,9 +10,14 @@ class ScheduleResult {
   /// all active days before the revision buffer window.
   final bool isScheduleOverloaded;
 
+  /// True when spaced-repetition reviews overflowed dailyReviewCap on one or
+  /// more days and had to be staggered forward.
+  final bool hasReviewOverflow;
+
   const ScheduleResult({
     required this.assignments,
     required this.isScheduleOverloaded,
+    this.hasReviewOverflow = false,
   });
 }
 
@@ -40,6 +45,30 @@ class SchedulerService {
   /// Normalizes any DateTime to YYYY-MM-DD 00:00:00 local time.
   static DateTime normalizeDate(DateTime dt) =>
       DateTime(dt.year, dt.month, dt.day);
+
+  /// Returns the first active study day on or after [candidate] that avoids
+  /// [catchUpWeekday] (when non-zero), clamped to before [examDate].
+  DateTime nextActiveStudyDay({
+    required DateTime candidate,
+    required ScheduleSettings settings,
+  }) {
+    final normalized = normalizeDate(candidate);
+    final exam = normalizeDate(settings.examDate);
+    final latestDay = exam.subtract(const Duration(days: 1));
+
+    var cursor = normalized;
+    for (var i = 0; i < 7; i++) {
+      final isCatchUp = settings.catchUpWeekday != 0 &&
+          cursor.weekday == settings.catchUpWeekday;
+      if (!isCatchUp) {
+        return cursor.isAfter(latestDay) && !latestDay.isBefore(normalized)
+            ? latestDay
+            : cursor;
+      }
+      cursor = cursor.add(const Duration(days: 1));
+    }
+    return normalized;
+  }
 
   /// Clamps a target review date so it never exceeds examDate - 1 day
   /// (when examDate is at least one day ahead).
@@ -80,6 +109,7 @@ class SchedulerService {
       return const ScheduleResult(
         assignments: {},
         isScheduleOverloaded: false,
+        hasReviewOverflow: false,
       );
     }
 
@@ -92,7 +122,6 @@ class SchedulerService {
         reviews.add(topic);
       } else {
         if (settings.panicMode && topic.yieldLevel == 3) {
-          // Temporarily hide/skip Low-Yield topics in Panic Mode.
           assignments[topic.id] = null;
           continue;
         }
@@ -100,13 +129,55 @@ class SchedulerService {
       }
     }
 
-    // Keep spaced-repetition target dates; roll any past date forward to start.
+    // Enforce dailyReviewCap across reviews while honoring target dates.
+    final reviewCap = settings.dailyReviewCap < 1 ? 1 : settings.dailyReviewCap;
+    final latestReviewDay = exam.subtract(const Duration(days: 1)).isBefore(start)
+        ? start
+        : exam.subtract(const Duration(days: 1));
+
+    reviews.sort((a, b) {
+      final aDate = a.assignedDate == null ? start : normalizeDate(a.assignedDate!);
+      final bDate = b.assignedDate == null ? start : normalizeDate(b.assignedDate!);
+      final aRolled = aDate.isBefore(start) ? start : aDate;
+      final bRolled = bDate.isBefore(start) ? start : bDate;
+      final dateCmp = aRolled.compareTo(bRolled);
+      if (dateCmp != 0) return dateCmp;
+
+      // Higher revision stage and higher yield get the earlier slot.
+      final stageCmp = b.revisionStage.compareTo(a.revisionStage);
+      if (stageCmp != 0) return stageCmp;
+
+      final yieldCmp = a.yieldLevel.compareTo(b.yieldLevel);
+      if (yieldCmp != 0) return yieldCmp;
+
+      return a.id.compareTo(b.id);
+    });
+
+    final reviewLoadByDay = <DateTime, int>{};
+    var hasReviewOverflow = false;
+
     for (final review in reviews) {
-      final current = review.assignedDate == null
+      final raw = review.assignedDate == null
           ? start
           : normalizeDate(review.assignedDate!);
-      final rolled = current.isBefore(start) ? start : current;
-      assignments[review.id] = clampToBeforeExam(rolled, exam, start);
+      var candidate = clampToBeforeExam(
+        raw.isBefore(start) ? start : raw,
+        exam,
+        start,
+      );
+
+      while ((reviewLoadByDay[candidate] ?? 0) >= reviewCap &&
+          candidate.isBefore(latestReviewDay)) {
+        hasReviewOverflow = true;
+        candidate = candidate.add(const Duration(days: 1));
+      }
+
+      if ((reviewLoadByDay[candidate] ?? 0) >= reviewCap) {
+        hasReviewOverflow = true;
+      }
+
+      reviewLoadByDay[candidate] = (reviewLoadByDay[candidate] ?? 0) + 1;
+      assignments[review.id] = candidate;
     }
 
     // Sort New/Partial: Partial (status == 1) first, then yieldLevel asc, then id asc.
@@ -125,6 +196,7 @@ class SchedulerService {
       return ScheduleResult(
         assignments: assignments,
         isScheduleOverloaded: false,
+        hasReviewOverflow: hasReviewOverflow,
       );
     }
 
@@ -149,7 +221,6 @@ class SchedulerService {
       cursor = cursor.add(const Duration(days: 1));
     }
 
-    // Fallback: guarantee at least one study day even if deadline falls on catch-up day.
     if (activeDays.isEmpty) {
       activeDays.add(start);
     }
@@ -166,7 +237,7 @@ class SchedulerService {
       if (topicIndex >= newOrPartial.length) break;
     }
 
-    // If topics remain, evenly distribute them across active days rather than
+    // Evenly distribute overflow topics across active days rather than
     // spilling into the revision buffer.
     var isOverloaded = false;
     if (topicIndex < newOrPartial.length) {
@@ -183,6 +254,7 @@ class SchedulerService {
     return ScheduleResult(
       assignments: assignments,
       isScheduleOverloaded: isOverloaded,
+      hasReviewOverflow: hasReviewOverflow,
     );
   }
 
@@ -243,16 +315,21 @@ class SchedulerService {
     }
   }
 
-  /// Triage Rule: Partial -> status 1, assignedDate = tomorrow, rebalance.
+  /// Triage Rule: Partial -> status 1, assignedDate = next active day from tomorrow.
   TriageUpdate markTopicPartial({
     required Topic topic,
     required DateTime today,
+    required ScheduleSettings settings,
   }) {
     final tomorrow = normalizeDate(today).add(const Duration(days: 1));
+    final targetDate = nextActiveStudyDay(
+      candidate: tomorrow,
+      settings: settings,
+    );
     return TriageUpdate(
       status: 1,
       revisionStage: topic.revisionStage,
-      assignedDate: tomorrow,
+      assignedDate: targetDate,
       completedAt: null,
       shouldRecalculateFromTomorrow: true,
     );
