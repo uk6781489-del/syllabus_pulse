@@ -1,0 +1,44 @@
+[
+  {
+    "subject": "Pathology",
+    "chapter": "Cardiovascular System",
+    "topicTitle": "Heart Failure Pathophysiology & Drugs",
+    "yieldLevel": 1,
+    "sourceNote": "Textbook p. 310–322"
+  },
+  {
+    "subject": "Pathology",
+    "chapter": "Cardiovascular System",
+    "topicTitle": "Ischemic Heart Disease & Myocardial Infarction",
+    "yieldLevel": 1,
+    "sourceNote": "Robbins Ch. 12 • Notes p. 44"
+  },
+  {
+    "subject": "Pathology",
+    "chapter": "Renal System",
+    "topicTitle": "Nephritic vs Nephrotic Syndromes",
+    "yieldLevel": 1,
+    "sourceNote": "https://en.wikipedia.org/wiki/Nephrotic_syndrome"
+  },
+  {
+    "subject": "Pathology",
+    "chapter": "Renal System",
+    "topicTitle": "Renal Tubular Acidosis (Types 1, 2 & 4)",
+    "yieldLevel": 2,
+    "sourceNote": "Summary PDF p. 18"
+  },
+  {
+    "subject": "Pharmacology",
+    "chapter": "Autonomic Nervous System",
+    "topicTitle": "Cholinergic Agonists & Anticholinesterases",
+    "yieldLevel": 2,
+    "sourceNote": "Katzung Ch. 7"
+  },
+  {
+    "subject": "Pharmacology",
+    "chapter": "Antimicrobials",
+    "topicTitle": "Beta-Lactam Antibiotics & Resistance",
+    "yieldLevel": 1,
+    "sourceNote": "https://en.wikipedia.org/wiki/Beta-lactam_antibiotic"
+  }
+]
