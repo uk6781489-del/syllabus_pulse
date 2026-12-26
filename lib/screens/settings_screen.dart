@@ -2,11 +2,17 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
-import '../models/schedule_settings.dart';
 import '../providers/study_provider.dart';
 
-class SettingsScreen extends StatelessWidget {
+class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  double? _bufferPreview;
 
   @override
   Widget build(BuildContext context) {
@@ -14,6 +20,7 @@ class SettingsScreen extends StatelessWidget {
     final settings = provider.settings;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final displayBuffer = _bufferPreview ?? settings.revisionBufferPercent;
 
     return Scaffold(
       appBar: AppBar(
@@ -99,6 +106,50 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 const Divider(height: 1),
                 ListTile(
+                  leading: const Icon(Icons.replay_outlined),
+                  title: const Text('Daily Review Quota'),
+                  subtitle: Text(
+                    'Stagger excess reviews past ${settings.dailyReviewCap}/day',
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton.outlined(
+                        onPressed: settings.dailyReviewCap > 1
+                            ? () => provider.updateSettings(
+                                  settings.copyWith(
+                                    dailyReviewCap:
+                                        settings.dailyReviewCap - 1,
+                                  ),
+                                )
+                            : null,
+                        icon: const Icon(Icons.remove, size: 18),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        child: Text(
+                          '${settings.dailyReviewCap}',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      IconButton.outlined(
+                        onPressed: settings.dailyReviewCap < 8
+                            ? () => provider.updateSettings(
+                                  settings.copyWith(
+                                    dailyReviewCap:
+                                        settings.dailyReviewCap + 1,
+                                  ),
+                                )
+                            : null,
+                        icon: const Icon(Icons.add, size: 18),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
                   leading: const Icon(Icons.weekend_outlined),
                   title: const Text('Weekly Catch-Up Day'),
                   subtitle: const Text(
@@ -150,7 +201,7 @@ class SettingsScreen extends StatelessWidget {
                             ),
                           ),
                           Text(
-                            '${(settings.revisionBufferPercent * 100).round()}%',
+                            '${(displayBuffer * 100).round()}%',
                             style: theme.textTheme.titleSmall?.copyWith(
                               fontWeight: FontWeight.w700,
                               color: colors.primary,
@@ -160,19 +211,23 @@ class SettingsScreen extends StatelessWidget {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Reserves the final ${(settings.revisionBufferPercent * 100).round()}% of days strictly for spaced repetition.',
+                        'Reserves the final ${(displayBuffer * 100).round()}% of days strictly for spaced repetition.',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: colors.onSurfaceVariant,
                         ),
                       ),
                       Slider(
-                        value: settings.revisionBufferPercent,
+                        value: displayBuffer,
                         min: 0.10,
                         max: 0.40,
                         divisions: 6,
-                        label: '${(settings.revisionBufferPercent * 100).round()}%',
+                        label: '${(displayBuffer * 100).round()}%',
                         onChanged: (value) {
-                          provider.updateSettings(
+                          setState(() => _bufferPreview = value);
+                        },
+                        onChangeEnd: (value) async {
+                          setState(() => _bufferPreview = null);
+                          await provider.updateSettings(
                             settings.copyWith(revisionBufferPercent: value),
                           );
                         },
