@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 
 import '../data/database.dart';
 import '../providers/study_provider.dart';
+import '../services/date_utils.dart' as app_date;
 import '../widgets/add_topic_dialog.dart';
 
 enum _SyllabusFilter { all, highYield, pending, inReview, mastered }
@@ -19,6 +20,9 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
   _SyllabusFilter _activeFilter = _SyllabusFilter.all;
+  final Set<int> _selectedIds = <int>{};
+
+  bool get _inSelectionMode => _selectedIds.isNotEmpty;
 
   @override
   void dispose() {
@@ -60,106 +64,12 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
     return grouped;
   }
 
-  Future<void> _importJson(
-    BuildContext context,
-    StudyProvider provider, {
-    required bool restoreBackup,
-  }) async {
-    if (restoreBackup && provider.allTopics.isNotEmpty) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Restore full backup?'),
-          content: const Text(
-            'Restoring a backup replaces your current topics and preserves '
-            'all saved progress, review stages, and dates.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('Restore'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true) return;
-    }
-
-    try {
-      final count = await provider.importSyllabusFromJson(
-        restoreBackup: restoreBackup,
-      );
-      if (!context.mounted) return;
-      if (count > 0) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            behavior: SnackBarBehavior.floating,
-            content: Text(
-              restoreBackup
-                  ? 'Restored $count topics with full study progress.'
-                  : 'Imported $count micro-topics and updated schedule.',
-            ),
-          ),
-        );
-      }
-    } catch (e) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          backgroundColor: Theme.of(context).colorScheme.error,
-          content: Text('Import failed: $e'),
-        ),
-      );
-    }
-  }
-
-  Future<void> _exportJson(BuildContext context, StudyProvider provider) async {
-    if (provider.allTopics.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('Add or import topics before exporting.'),
-        ),
-      );
-      return;
-    }
-
-    try {
-      final path = await provider.exportSyllabus();
-      if (!context.mounted || path == null) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          behavior: SnackBarBehavior.floating,
-          content: Text('Backup exported successfully.'),
-        ),
-      );
-    } catch (e) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          behavior: SnackBarBehavior.floating,
-          backgroundColor: Theme.of(context).colorScheme.error,
-          content: Text('Export failed: $e'),
-        ),
-      );
-    }
-  }
-
-  Future<void> _confirmAndDeleteTopic(
-    BuildContext context,
-    StudyProvider provider,
-    Topic topic,
-  ) async {
+  Future<bool> _confirmDeleteDialog(BuildContext context, String title) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Delete topic?'),
-        content: Text('Remove "${topic.topicTitle}" from your syllabus?'),
+        content: Text('Remove "$title" from your syllabus?'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
@@ -176,32 +86,39 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
         ],
       ),
     );
-    if (confirmed != true) return;
-
-    final snapshot = await provider.deleteTopic(topic);
-    if (!context.mounted) return;
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        behavior: SnackBarBehavior.floating,
-        content: Text('Deleted "${topic.topicTitle}".'),
-        action: SnackBarAction(
-          label: 'Undo',
-          onPressed: () => provider.restoreDeletedTopic(snapshot),
-        ),
-      ),
-    );
+    return confirmed ?? false;
   }
 
-  Future<void> _loadSample(BuildContext context, StudyProvider provider) async {
-    final count = await provider.loadSampleSyllabus();
-    if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        behavior: SnackBarBehavior.floating,
-        content: Text('Loaded $count sample micro-topics.'),
-      ),
-    );
+  Future<void> _importJson(
+    BuildContext context,
+    StudyProvider provider, {
+    required bool restoreBackup,
+  }) async {
+    try {
+      final count = await provider.importTopics(restoreBackup: restoreBackup);
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text(
+            count == 0
+                ? 'No new topics added (duplicates skipped).'
+                : restoreBackup
+                    ? 'Restored $count topics with saved progress.'
+                    : 'Imported $count micro-topics.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: Theme.of(context).colorScheme.error,
+          content: Text('Import failed: $e'),
+        ),
+      );
+    }
   }
 
   @override
@@ -213,68 +130,136 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
     final grouped = _groupBySubjectChapter(filtered);
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text(
-          'Syllabus',
-          style: TextStyle(fontWeight: FontWeight.w700),
-        ),
-        actions: [
-          PopupMenuButton<String>(
-            tooltip: 'Syllabus actions',
-            onSelected: (value) async {
-              switch (value) {
-                case 'import':
-                  await _importJson(context, provider, restoreBackup: false);
-                case 'restore':
-                  await _importJson(context, provider, restoreBackup: true);
-                case 'export':
-                  await _exportJson(context, provider);
-                case 'sample':
-                  await _loadSample(context, provider);
-              }
-            },
-            itemBuilder: (context) => const [
-              PopupMenuItem(
-                value: 'import',
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.file_upload_outlined),
-                  title: Text('Import Syllabus (Fresh)'),
+      appBar: _inSelectionMode
+          ? AppBar(
+              leading: IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => setState(() => _selectedIds.clear()),
+              ),
+              title: Text('${_selectedIds.length} selected'),
+            )
+          : AppBar(
+              title: const Text(
+                'Syllabus',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              actions: [
+                PopupMenuButton<String>(
+                  onSelected: (value) async {
+                    switch (value) {
+                      case 'import':
+                        await _importJson(context, provider,
+                            restoreBackup: false);
+                      case 'restore':
+                        await _importJson(context, provider,
+                            restoreBackup: true);
+                      case 'export':
+                        await provider.exportSyllabus();
+                      case 'sample':
+                        final count = await provider.loadSampleSyllabus();
+                        if (!context.mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            behavior: SnackBarBehavior.floating,
+                            content: Text(
+                              count == 0
+                                  ? 'Sample topics are already loaded.'
+                                  : 'Loaded $count sample topics.',
+                            ),
+                          ),
+                        );
+                    }
+                  },
+                  itemBuilder: (context) => const [
+                    PopupMenuItem(
+                      value: 'import',
+                      child: ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.file_upload_outlined),
+                        title: Text('Import Syllabus JSON'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'restore',
+                      child: ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.restore),
+                        title: Text('Restore Full Backup'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'export',
+                      child: ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.share_outlined),
+                        title: Text('Export & Share JSON'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'sample',
+                      child: ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.playlist_add_check),
+                        title: Text('Load Sample Syllabus'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+      floatingActionButton: _inSelectionMode
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: () => AddTopicDialog.show(context),
+              icon: const Icon(Icons.add),
+              label: const Text('Add Topic'),
+            ),
+      bottomNavigationBar: _inSelectionMode
+          ? SafeArea(
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: colors.surfaceContainerHigh,
+                  border:
+                      Border(top: BorderSide(color: colors.outlineVariant)),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    TextButton.icon(
+                      onPressed: () async {
+                        final ids = Set<int>.of(_selectedIds);
+                        setState(() => _selectedIds.clear());
+                        await provider.bulkDelete(ids);
+                      },
+                      icon: Icon(Icons.delete_outline, color: colors.error),
+                      label: Text('Delete',
+                          style: TextStyle(color: colors.error)),
+                    ),
+                    TextButton.icon(
+                      onPressed: () async {
+                        final ids = Set<int>.of(_selectedIds);
+                        setState(() => _selectedIds.clear());
+                        await provider.bulkMarkMastered(ids);
+                      },
+                      icon: const Icon(Icons.verified_outlined),
+                      label: const Text('Mark Mastered'),
+                    ),
+                    TextButton.icon(
+                      onPressed: () async {
+                        final ids = Set<int>.of(_selectedIds);
+                        setState(() => _selectedIds.clear());
+                        await provider.bulkMoveToToday(ids);
+                      },
+                      icon: const Icon(Icons.today_outlined),
+                      label: const Text('Move to Today'),
+                    ),
+                  ],
                 ),
               ),
-              PopupMenuItem(
-                value: 'restore',
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.restore),
-                  title: Text('Restore Full Backup'),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'export',
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.file_download_outlined),
-                  title: Text('Export Backup JSON'),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'sample',
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.playlist_add_check),
-                  title: Text('Load Sample Syllabus'),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => AddTopicDialog.show(context),
-        icon: const Icon(Icons.add),
-        label: const Text('Add Topic'),
-      ),
+            )
+          : null,
       body: Column(
         children: [
           Padding(
@@ -315,34 +300,6 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
               ],
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-            child: Row(
-              children: [
-                OutlinedButton.icon(
-                  onPressed: () =>
-                      _importJson(context, provider, restoreBackup: false),
-                  icon: const Icon(Icons.file_upload_outlined, size: 18),
-                  label: const Text('Import JSON'),
-                ),
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed: () => _exportJson(context, provider),
-                  icon: const Icon(Icons.file_download_outlined, size: 18),
-                  label: const Text('Export'),
-                ),
-                if (provider.allTopics.isEmpty) ...[
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: FilledButton.tonal(
-                      onPressed: () => _loadSample(context, provider),
-                      child: const Text('Sample'),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
           Expanded(
             child: filtered.isEmpty
                 ? Center(
@@ -350,7 +307,7 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
                       padding: const EdgeInsets.all(24),
                       child: Text(
                         provider.allTopics.isEmpty
-                            ? 'Your syllabus is empty. Import a JSON file, load the sample syllabus, or tap Add Topic.'
+                            ? 'Your syllabus is empty. Tap Add Topic or import JSON.'
                             : 'No topics match your current search and filter.',
                         style: theme.textTheme.bodyMedium?.copyWith(
                           color: colors.onSurfaceVariant,
@@ -362,57 +319,23 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
                 : ListView(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
                     children: grouped.entries.map((subjectEntry) {
-                      final subject = subjectEntry.key;
-                      final chapters = subjectEntry.value;
-                      final subjectCount = chapters.values
-                          .fold<int>(0, (sum, list) => sum + list.length);
-
-                      return Card(
-                        margin: const EdgeInsets.only(bottom: 12),
-                        clipBehavior: Clip.antiAlias,
-                        child: ExpansionTile(
-                          initiallyExpanded: grouped.length <= 3,
-                          shape: const Border(),
-                          title: Text(
-                            subject,
-                            style: const TextStyle(fontWeight: FontWeight.w700),
-                          ),
-                          subtitle: Text(
-                            '${chapters.length} chapters • $subjectCount topics',
-                          ),
-                          children: chapters.entries.map((chapterEntry) {
-                            final chapter = chapterEntry.key;
-                            final topics = chapterEntry.value;
-
-                            return Padding(
-                              padding: const EdgeInsets.only(left: 12),
-                              child: ExpansionTile(
-                                initiallyExpanded: true,
-                                shape: const Border(),
-                                title: Text(
-                                  chapter,
-                                  style: theme.textTheme.titleSmall?.copyWith(
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                children: topics.map((topic) {
-                                  return _SyllabusTopicTile(
-                                    topic: topic,
-                                    onEdit: () => AddTopicDialog.show(
-                                      context,
-                                      existingTopic: topic,
-                                    ),
-                                    onDelete: () => _confirmAndDeleteTopic(
-                                      context,
-                                      provider,
-                                      topic,
-                                    ),
-                                  );
-                                }).toList(),
-                              ),
-                            );
-                          }).toList(),
-                        ),
+                      return _SubjectSection(
+                        subject: subjectEntry.key,
+                        chapters: subjectEntry.value,
+                        selectedIds: _selectedIds,
+                        inSelectionMode: _inSelectionMode,
+                        onToggleSelect: (id) {
+                          setState(() {
+                            if (_selectedIds.contains(id)) {
+                              _selectedIds.remove(id);
+                            } else {
+                              _selectedIds.add(id);
+                            }
+                          });
+                        },
+                        onConfirmDelete: (topic) =>
+                            _confirmDeleteDialog(context, topic.topicTitle),
+                        onDelete: (topic) => provider.deleteTopic(topic.id),
                       );
                     }).toList(),
                   ),
@@ -423,41 +346,129 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
   }
 
   Widget _buildFilterChip(String label, _SyllabusFilter filter) {
-    final selected = _activeFilter == filter;
     return Padding(
       padding: const EdgeInsets.only(right: 8),
       child: FilterChip(
         label: Text(label),
-        selected: selected,
+        selected: _activeFilter == filter,
         onSelected: (_) => setState(() => _activeFilter = filter),
       ),
     );
   }
 }
 
-class _SyllabusTopicTile extends StatelessWidget {
-  final Topic topic;
-  final VoidCallback onEdit;
-  final VoidCallback onDelete;
+class _SubjectSection extends StatefulWidget {
+  final String subject;
+  final Map<String, List<Topic>> chapters;
+  final Set<int> selectedIds;
+  final bool inSelectionMode;
+  final ValueChanged<int> onToggleSelect;
+  final Future<bool> Function(Topic topic) onConfirmDelete;
+  final Future<void> Function(Topic topic) onDelete;
 
-  const _SyllabusTopicTile({
+  const _SubjectSection({
+    required this.subject,
+    required this.chapters,
+    required this.selectedIds,
+    required this.inSelectionMode,
+    required this.onToggleSelect,
+    required this.onConfirmDelete,
+    required this.onDelete,
+  });
+
+  @override
+  State<_SubjectSection> createState() => _SubjectSectionState();
+}
+
+class _SubjectSectionState extends State<_SubjectSection> {
+  // Collapsed by default per v1.1 spec.
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final subjectCount = widget.chapters.values
+        .fold<int>(0, (sum, list) => sum + list.length);
+
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      clipBehavior: Clip.antiAlias,
+      child: ExpansionTile(
+        initiallyExpanded: _expanded,
+        onExpansionChanged: (v) => setState(() => _expanded = v),
+        shape: const Border(),
+        title: Text(
+          widget.subject,
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        subtitle: Text('${widget.chapters.length} chapters • $subjectCount topics'),
+        children: widget.chapters.entries.map((chapterEntry) {
+          return Padding(
+            padding: const EdgeInsets.only(left: 12),
+            child: ExpansionTile(
+              initiallyExpanded: true,
+              shape: const Border(),
+              title: Text(
+                chapterEntry.key,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              children: chapterEntry.value.map((topic) {
+                return _TopicRow(
+                  topic: topic,
+                  selected: widget.selectedIds.contains(topic.id),
+                  inSelectionMode: widget.inSelectionMode,
+                  onTap: () {
+                    if (widget.inSelectionMode) {
+                      widget.onToggleSelect(topic.id);
+                    } else {
+                      AddTopicDialog.show(context, existingTopic: topic);
+                    }
+                  },
+                  onLongPress: () => widget.onToggleSelect(topic.id),
+                  onConfirmDelete: () => widget.onConfirmDelete(topic),
+                  onDelete: () => widget.onDelete(topic),
+                );
+              }).toList(),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+}
+
+class _TopicRow extends StatelessWidget {
+  final Topic topic;
+  final bool selected;
+  final bool inSelectionMode;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+  final Future<bool> Function() onConfirmDelete;
+  final Future<void> Function() onDelete;
+
+  const _TopicRow({
     required this.topic,
-    required this.onEdit,
+    required this.selected,
+    required this.inSelectionMode,
+    required this.onTap,
+    required this.onLongPress,
+    required this.onConfirmDelete,
     required this.onDelete,
   });
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
+    final colors = Theme.of(context).colorScheme;
 
     final statusText = switch (topic.status) {
       2 => 'Mastered',
       1 => 'Partial',
       _ => switch (topic.revisionStage) {
-          1 => '3d Review',
-          2 => '7d Review',
-          3 => '21d Review',
+          1 => 'Review 1',
+          2 => 'Review 2',
+          3 => 'Review 3',
           _ => 'New',
         },
     };
@@ -468,52 +479,65 @@ class _SyllabusTopicTile extends StatelessWidget {
       _ => 'Med',
     };
 
-    final dateText = topic.assignedDate == null
-        ? (topic.status == 2 ? 'Completed' : 'Deferred')
-        : DateFormat('MMM d').format(topic.assignedDate!);
+    final dateText = topic.assignedDayEpoch == null
+        ? (topic.status == 2 ? 'Completed' : 'Unscheduled')
+        : DateFormat('MMM d')
+            .format(app_date.DateUtils.fromEpochDay(topic.assignedDayEpoch!));
 
-    return ListTile(
-      dense: true,
-      contentPadding: const EdgeInsets.only(left: 16, right: 8),
-      leading: Icon(
-        topic.status == 2
-            ? Icons.check_circle
-            : topic.revisionStage > 0
-                ? Icons.replay_circle_filled
-                : Icons.radio_button_unchecked,
-        color: topic.status == 2
-            ? colors.primary
-            : topic.revisionStage > 0
-                ? colors.tertiary
-                : colors.outline,
+    return Dismissible(
+      key: ValueKey('topic_${topic.id}'),
+      direction: inSelectionMode
+          ? DismissDirection.none
+          : DismissDirection.endToStart,
+      background: Container(
+        color: colors.error,
+        alignment: Alignment.centerRight,
+        padding: const EdgeInsets.only(right: 20),
+        child: Icon(Icons.delete_outline, color: colors.onError),
       ),
-      title: Text(
-        topic.topicTitle,
-        style: TextStyle(
-          decoration:
-              topic.status == 2 ? TextDecoration.lineThrough : TextDecoration.none,
-          color: topic.status == 2 ? colors.onSurfaceVariant : null,
+      confirmDismiss: (_) => onConfirmDelete(),
+      onDismissed: (_) => onDelete(),
+      child: ListTile(
+        dense: true,
+        selected: selected,
+        onTap: onTap,
+        onLongPress: onLongPress,
+        leading: inSelectionMode
+            ? Checkbox(
+                value: selected,
+                onChanged: (_) => onLongPress(),
+              )
+            : Icon(
+                topic.status == 2
+                    ? Icons.check_circle
+                    : topic.revisionStage > 0
+                        ? Icons.replay_circle_filled
+                        : Icons.radio_button_unchecked,
+                color: topic.status == 2
+                    ? colors.primary
+                    : topic.revisionStage > 0
+                        ? colors.tertiary
+                        : colors.outline,
+              ),
+        title: Text(
+          topic.topicTitle,
+          style: TextStyle(
+            decoration: topic.status == 2
+                ? TextDecoration.lineThrough
+                : TextDecoration.none,
+            color: topic.status == 2 ? colors.onSurfaceVariant : null,
+          ),
         ),
-      ),
-      subtitle: Text('$yieldText • $statusText • $dateText'),
-      trailing: PopupMenuButton<String>(
-        onSelected: (value) {
-          if (value == 'edit') {
-            onEdit();
-          } else if (value == 'delete') {
-            onDelete();
-          }
-        },
-        itemBuilder: (context) => const [
-          PopupMenuItem(
-            value: 'edit',
-            child: Text('Edit'),
-          ),
-          PopupMenuItem(
-            value: 'delete',
-            child: Text('Delete'),
-          ),
-        ],
+        subtitle: Text('$yieldText • $statusText • $dateText'),
+        trailing: inSelectionMode
+            ? null
+            : IconButton(
+                icon: const Icon(Icons.delete_outline, size: 20),
+                onPressed: () async {
+                  final ok = await onConfirmDelete();
+                  if (ok) await onDelete();
+                },
+              ),
       ),
     );
   }
