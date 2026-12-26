@@ -286,7 +286,7 @@ class AppDatabase extends _$AppDatabase {
     return (mastered: mastered, total: total);
   }
 
-  Future> getMasteredByYield() async {
+    Future<Map<int, int>> getMasteredByYield() async {
     final rows = await (select(topics)..where((t) => t.status.equals(2))).get();
     final result = <int, int>{1: 0, 2: 0, 3: 0};
     for (final row in rows) {
