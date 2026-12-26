@@ -16,7 +16,7 @@ class NotificationService {
       'Morning lock-screen notifications naming your scheduled micro-topics.';
 
   static const int baseNotificationId = 100;
-  static const int fallbackWeeklyId = 107;
+  static const int windowDays = 14;
   static const int testNotificationId = 999;
 
   final FlutterLocalNotificationsPlugin _plugin =
@@ -26,15 +26,15 @@ class NotificationService {
   Future<void> _activeScheduleChain = Future<void>.value();
   VoidCallback? onNotificationTap;
 
-  Future<void> initialize() async {
+  Future<void> init() async {
     if (_initialized) return;
 
     tz_data.initializeTimeZones();
     try {
-      final timeZoneName = await FlutterTimezone.getLocalTimezone();
-      tz.setLocalLocation(tz.getLocation(timeZoneName));
+      final tzInfo = await FlutterTimezone.getLocalTimezone();
+      tz.setLocalLocation(tz.getLocation(tzInfo.identifier));
     } catch (e) {
-      debugPrint('Timezone lookup failed, falling back to UTC: $e');
+      debugPrint('TZ init failed: $e');
       tz.setLocalLocation(tz.UTC);
     }
 
@@ -72,7 +72,7 @@ class NotificationService {
   }
 
   Future<bool> requestPermissionIfNeeded() async {
-    await initialize();
+    await init();
     final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
         AndroidFlutterLocalNotificationsPlugin>();
     if (androidPlugin == null) return false;
@@ -82,7 +82,7 @@ class NotificationService {
   }
 
   Future<bool> areNotificationsEnabled() async {
-    await initialize();
+    await init();
     final androidPlugin = _plugin.resolvePlatformSpecificImplementation<
         AndroidFlutterLocalNotificationsPlugin>();
     if (androidPlugin == null) return false;
@@ -91,13 +91,18 @@ class NotificationService {
     return enabled ?? false;
   }
 
-  /// Serializes notification rebuilds so rapid triage taps never race.
+  /// Schedules a serialized rolling 14-day window (IDs 100..113).
   Future<void> rescheduleNext7Days({
     required AppDatabase database,
     required ScheduleSettings settings,
+    required bool hideLowYield,
   }) {
     final nextRun = _activeScheduleChain.then(
-      (_) => _performReschedule(database: database, settings: settings),
+      (_) => _performReschedule(
+        database: database,
+        settings: settings,
+        hideLowYield: hideLowYield,
+      ),
     );
     _activeScheduleChain = nextRun.catchError((Object e) {
       debugPrint('Notification reschedule error: $e');
@@ -108,9 +113,13 @@ class NotificationService {
   Future<void> _performReschedule({
     required AppDatabase database,
     required ScheduleSettings settings,
+    required bool hideLowYield,
   }) async {
-    await initialize();
+    await init();
     await _plugin.cancelAll();
+
+    final unfinished = await database.getAllUnfinishedTopics();
+    if (unfinished.isEmpty) return;
 
     final nowLocal = tz.TZDateTime.now(tz.local);
     final todayNormalized = DateTime(nowLocal.year, nowLocal.month, nowLocal.day);
@@ -125,11 +134,13 @@ class NotificationService {
     );
 
     final startIndex = nowLocal.isAfter(notificationTimeToday) ? 1 : 0;
-    var scheduledAny = false;
 
-    for (var i = startIndex; i < 7; i++) {
+    for (var i = startIndex; i < windowDays; i++) {
       final targetDate = todayNormalized.add(Duration(days: i));
-      final topicsForDay = await database.getTopicsForDate(targetDate);
+      final topicsForDay = await database.getTopicsForDate(
+        targetDate,
+        hideLowYield: hideLowYield,
+      );
 
       final scheduledTime = tz.TZDateTime(
         tz.local,
@@ -143,19 +154,21 @@ class NotificationService {
       final isCatchUpDay = settings.catchUpWeekday != 0 &&
           targetDate.weekday == settings.catchUpWeekday;
 
+      String? title;
       String? body;
-      String title = "Today's Study Focus";
 
       if (topicsForDay.isNotEmpty) {
+        title = topicsForDay.length == 1
+            ? '1 topic today'
+            : '${topicsForDay.length} topics today';
         body = _formatDailyBody(topicsForDay);
       } else if (isCatchUpDay) {
-        title = 'Weekly Catch-Up Day';
-        body = 'Catch-Up Day: Review tricky notes or rest up.';
+        title = 'Catch-Up Day';
+        body = 'Review tricky notes or rest up.';
       }
 
-      if (body == null) continue;
+      if (title == null || body == null) continue;
 
-      scheduledAny = true;
       await _plugin.zonedSchedule(
         baseNotificationId + i,
         title,
@@ -166,41 +179,13 @@ class NotificationService {
         payload: 'today',
       );
     }
-
-    // Day-8 weekly repeating fallback nudge so alerts never go silently dead
-    // if the user does not open the app for more than a week.
-    if (scheduledAny) {
-      final day8 = todayNormalized.add(const Duration(days: 7));
-      final fallbackTime = tz.TZDateTime(
-        tz.local,
-        day8.year,
-        day8.month,
-        day8.day,
-        settings.notificationHour,
-        settings.notificationMinute,
-      );
-      const fallbackTitle = 'Refresh Your Study Plan';
-      const fallbackBody =
-          'Open SyllabusPulse to update your upcoming 7-day study alerts.';
-
-      await _plugin.zonedSchedule(
-        fallbackWeeklyId,
-        fallbackTitle,
-        fallbackBody,
-        fallbackTime,
-        _buildDetails(title: fallbackTitle, body: fallbackBody),
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-        matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
-        payload: 'today',
-      );
-    }
   }
 
   Future<void> sendTestNotification() async {
-    await initialize();
+    await init();
     await requestPermissionIfNeeded();
 
-    const title = 'SyllabusPulse Test Alert';
+    const title = '2 topics today';
     const body =
         'Study: Heart Failure Pathophysiology • Review: Renal Tubular Acidosis';
 
