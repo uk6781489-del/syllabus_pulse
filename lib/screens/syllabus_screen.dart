@@ -60,15 +60,49 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
     return grouped;
   }
 
-  Future<void> _importJson(BuildContext context, StudyProvider provider) async {
+  Future<void> _importJson(
+    BuildContext context,
+    StudyProvider provider, {
+    required bool restoreBackup,
+  }) async {
+    if (restoreBackup && provider.allTopics.isNotEmpty) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Restore full backup?'),
+          content: const Text(
+            'Restoring a backup replaces your current topics and preserves '
+            'all saved progress, review stages, and dates.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Restore'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+
     try {
-      final count = await provider.importSyllabusFromJson();
+      final count = await provider.importSyllabusFromJson(
+        restoreBackup: restoreBackup,
+      );
       if (!context.mounted) return;
       if (count > 0) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             behavior: SnackBarBehavior.floating,
-            content: Text('Imported $count micro-topics and updated schedule.'),
+            content: Text(
+              restoreBackup
+                  ? 'Restored $count topics with full study progress.'
+                  : 'Imported $count micro-topics and updated schedule.',
+            ),
           ),
         );
       }
@@ -99,7 +133,7 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
       final path = await provider.exportSyllabus();
       if (!context.mounted || path == null) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
+        const SnackBar(
           behavior: SnackBarBehavior.floating,
           content: Text('Backup exported successfully.'),
         ),
@@ -114,6 +148,49 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
         ),
       );
     }
+  }
+
+  Future<void> _confirmAndDeleteTopic(
+    BuildContext context,
+    StudyProvider provider,
+    Topic topic,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete topic?'),
+        content: Text('Remove "${topic.topicTitle}" from your syllabus?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    final snapshot = await provider.deleteTopic(topic);
+    if (!context.mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        content: Text('Deleted "${topic.topicTitle}".'),
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () => provider.restoreDeletedTopic(snapshot),
+        ),
+      ),
+    );
   }
 
   Future<void> _loadSample(BuildContext context, StudyProvider provider) async {
@@ -147,7 +224,9 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
             onSelected: (value) async {
               switch (value) {
                 case 'import':
-                  await _importJson(context, provider);
+                  await _importJson(context, provider, restoreBackup: false);
+                case 'restore':
+                  await _importJson(context, provider, restoreBackup: true);
                 case 'export':
                   await _exportJson(context, provider);
                 case 'sample':
@@ -160,7 +239,15 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.file_upload_outlined),
-                  title: Text('Import JSON'),
+                  title: Text('Import Syllabus (Fresh)'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'restore',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.restore),
+                  title: Text('Restore Full Backup'),
                 ),
               ),
               PopupMenuItem(
@@ -168,7 +255,7 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.file_download_outlined),
-                  title: Text('Export JSON'),
+                  title: Text('Export Backup JSON'),
                 ),
               ),
               PopupMenuItem(
@@ -233,7 +320,8 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
             child: Row(
               children: [
                 OutlinedButton.icon(
-                  onPressed: () => _importJson(context, provider),
+                  onPressed: () =>
+                      _importJson(context, provider, restoreBackup: false),
                   icon: const Icon(Icons.file_upload_outlined, size: 18),
                   label: const Text('Import JSON'),
                 ),
@@ -314,18 +402,11 @@ class _SyllabusScreenState extends State<SyllabusScreen> {
                                       context,
                                       existingTopic: topic,
                                     ),
-                                    onDelete: () async {
-                                      await provider.deleteTopic(topic.id);
-                                      if (!context.mounted) return;
-                                      ScaffoldMessenger.of(context).showSnackBar(
-                                        SnackBar(
-                                          behavior: SnackBarBehavior.floating,
-                                          content: Text(
-                                            'Deleted "${topic.topicTitle}".',
-                                          ),
-                                        ),
-                                      );
-                                    },
+                                    onDelete: () => _confirmAndDeleteTopic(
+                                      context,
+                                      provider,
+                                      topic,
+                                    ),
                                   );
                                 }).toList(),
                               ),
