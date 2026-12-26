@@ -159,7 +159,7 @@ class StatsScreen extends StatelessWidget {
             },
           ),
           const SizedBox(height: 12),
-          FutureBuilder>(
+          FutureBuilder<Map<int, int>>(
             future: db.getMasteredByYield(),
             builder: (context, snap) {
               final map = snap.data ?? const {1: 0, 2: 0, 3: 0};
