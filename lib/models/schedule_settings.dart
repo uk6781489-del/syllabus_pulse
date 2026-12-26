@@ -1,31 +1,27 @@
 import 'package:flutter/material.dart';
 
-/// Immutable user preferences governing scheduling and daily notifications.
+enum ReviewPreset { default_, intensive, relaxed }
+
 class ScheduleSettings {
   static const int defaultExamOffsetDays = 90;
   static const int defaultDailyNewTopicCap = 2;
   static const int defaultDailyReviewCap = 2;
-  static const int defaultCatchUpWeekday = DateTime.sunday; // 7
+  static const int defaultCatchUpWeekday = DateTime.sunday;
   static const double defaultRevisionBufferPercent = 0.25;
   static const bool defaultPanicMode = false;
   static const int defaultNotificationHour = 7;
   static const int defaultNotificationMinute = 30;
+  static const ReviewPreset defaultReviewPreset = ReviewPreset.default_;
 
   final DateTime examDate;
   final int dailyNewTopicCap;
   final int dailyReviewCap;
-
-  /// Weekday 1..7 (Monday..Sunday), or 0 for no catch-up day.
   final int catchUpWeekday;
-
-  /// Fraction of days before examDate reserved strictly for revision (0.10–0.40).
   final double revisionBufferPercent;
-
-  /// When true, temporarily hides/skips yieldLevel == 3 (Low-Yield) topics.
   final bool panicMode;
-
   final int notificationHour;
   final int notificationMinute;
+  final ReviewPreset reviewPreset;
 
   const ScheduleSettings({
     required this.examDate,
@@ -36,6 +32,7 @@ class ScheduleSettings {
     this.panicMode = defaultPanicMode,
     this.notificationHour = defaultNotificationHour,
     this.notificationMinute = defaultNotificationMinute,
+    this.reviewPreset = defaultReviewPreset,
   });
 
   factory ScheduleSettings.defaults([DateTime? now]) {
@@ -49,6 +46,12 @@ class ScheduleSettings {
   TimeOfDay get notificationTime =>
       TimeOfDay(hour: notificationHour, minute: notificationMinute);
 
+  List<int> get reviewIntervals => switch (reviewPreset) {
+        ReviewPreset.default_ => const [3, 7, 21],
+        ReviewPreset.intensive => const [2, 5, 14],
+        ReviewPreset.relaxed => const [5, 10, 30],
+      };
+
   ScheduleSettings copyWith({
     DateTime? examDate,
     int? dailyNewTopicCap,
@@ -58,6 +61,7 @@ class ScheduleSettings {
     bool? panicMode,
     int? notificationHour,
     int? notificationMinute,
+    ReviewPreset? reviewPreset,
   }) {
     final normalizedExam = examDate == null
         ? this.examDate
@@ -73,6 +77,7 @@ class ScheduleSettings {
       panicMode: panicMode ?? this.panicMode,
       notificationHour: notificationHour ?? this.notificationHour,
       notificationMinute: notificationMinute ?? this.notificationMinute,
+      reviewPreset: reviewPreset ?? this.reviewPreset,
     );
   }
 
